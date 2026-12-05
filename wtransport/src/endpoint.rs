@@ -855,8 +855,11 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn dropping_driver_before_settings_closes_quic_connection() {
+    /// A server endpoint, and a plain QUIC client endpoint that trusts it and uses
+    /// `transport_config`.
+    fn server_and_quic_client(
+        transport_config: quinn::TransportConfig,
+    ) -> (Endpoint<endpoint_side::Server>, quinn::Endpoint) {
         let identity = Identity::self_signed(["localhost"]).unwrap();
 
         let mut root_store = RootCertStore::empty();
@@ -873,11 +876,6 @@ mod tests {
                 .build(),
         )
         .unwrap();
-        let server_address = server.local_addr().unwrap();
-
-        let mut transport_config = quinn::TransportConfig::default();
-        transport_config.max_concurrent_uni_streams(0u32.into());
-        transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
 
         let tls_config = build_default_tls_config(Arc::new(root_store), None);
         let mut client_config = quinn::ClientConfig::new(Arc::new(
@@ -888,18 +886,41 @@ mod tests {
         let mut client = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
         client.set_default_client_config(client_config);
 
-        let connecting = client.connect(server_address, "localhost").unwrap();
-        let quic_connection = server.accept().await.0.await.unwrap();
-        let client_connection = connecting.await.unwrap();
+        (server, client)
+    }
 
-        let driver = Driver::init(quic_connection.clone());
-        drop(driver);
-        drop(quic_connection);
+    #[tokio::test]
+    async fn dropping_driver_before_settings_closes_quic_connection() {
+        let mut no_uni_stream = quinn::TransportConfig::default();
+        no_uni_stream.max_concurrent_uni_streams(0u32.into());
 
-        assert!(
-            tokio::time::timeout(Duration::from_secs(5), client_connection.closed())
-                .await
-                .is_ok()
-        );
+        // The control stream opens, but its type and SETTINGS cannot be sent.
+        let mut no_stream_credit = quinn::TransportConfig::default();
+        no_stream_credit.stream_receive_window(0u32.into());
+
+        for (peer, mut transport_config) in [
+            ("no uni stream", no_uni_stream),
+            ("no stream credit", no_stream_credit),
+        ] {
+            transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
+            let (server, client) = server_and_quic_client(transport_config);
+
+            let connecting = client
+                .connect(server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let quic_connection = server.accept().await.0.await.unwrap();
+            let client_connection = connecting.await.unwrap();
+
+            let driver = Driver::init(quic_connection.clone());
+            drop(driver);
+            drop(quic_connection);
+
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), client_connection.closed())
+                    .await
+                    .is_ok(),
+                "{peer}: the connection is still open"
+            );
+        }
     }
 }
