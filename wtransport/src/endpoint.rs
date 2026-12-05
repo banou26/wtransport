@@ -969,4 +969,42 @@ mod tests {
                 .is_ok()
         );
     }
+
+    #[tokio::test]
+    async fn dropping_incoming_session_with_incomplete_stream_closes_quic_connection() {
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
+        let (server, client) = server_and_quic_client(transport_config);
+
+        let connecting = client
+            .connect(server.local_addr().unwrap(), "localhost")
+            .unwrap();
+        let mut incoming_session = server.accept().await.into_future();
+
+        // A stream whose type never completes, then one of a reserved type, which the driver
+        // drops: as it accepts streams in order, the STOP_SENDING for the second one shows
+        // that it holds the first.
+        let peer = async {
+            let client_connection = connecting.await.unwrap();
+            let mut incomplete = client_connection.open_uni().await.unwrap();
+            incomplete.write_all(&[0x40]).await.unwrap();
+            let mut reserved = client_connection.open_uni().await.unwrap();
+            reserved.write_all(&[0x21]).await.unwrap();
+            reserved.stopped().await.unwrap();
+            (client_connection, incomplete)
+        };
+        let (client_connection, _incomplete) = tokio::select! {
+            result = &mut incoming_session => panic!("no request was sent: {:?}", result.err()),
+            peer = peer => peer,
+        };
+
+        // As a server does when its deadline for the session request elapses.
+        drop(incoming_session);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), client_connection.closed())
+                .await
+                .is_ok()
+        );
+    }
 }
