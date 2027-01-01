@@ -25,7 +25,11 @@ pub enum ConnectionError {
     #[error("connection locally aborted: {0}")]
     LocalH3Error(H3Error),
 
-    /// The connection timed out.
+    /// Indicates a connection timed out.
+    ///
+    /// The connection timed out, or a server session exceeded its establishment deadline.
+    /// A server timeout refuses before the QUIC handshake or closes the QUIC connection during
+    /// setup.
     #[error("connection timed out")]
     TimedOut,
 
@@ -48,6 +52,7 @@ impl ConnectionError {
         match driver_error {
             DriverError::Proto(error_code) => Self::local_h3_error(error_code),
             DriverError::ApplicationClosed(close) => Self::ApplicationClosed(close),
+            DriverError::LocallyClosed => Self::LocallyClosed,
             DriverError::NotConnected => Self::no_connect(quic_connection),
         }
     }

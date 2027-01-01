@@ -14,14 +14,19 @@ use quinn::TokioRuntime;
 use std::collections::HashMap;
 use std::future::Future;
 use std::future::IntoFuture;
-use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::net::SocketAddrV4;
 use std::net::SocketAddrV6;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::task::Context;
 use std::task::Poll;
+use std::time::Duration;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::debug;
 use url::Host;
 use url::Url;
@@ -40,7 +45,9 @@ pub mod endpoint_side {
     ///
     /// Use [`Endpoint::server`] to create and server-endpoint.
     pub struct Server {
-        pub(super) _marker: PhantomData<()>,
+        pub(super) pending_session_slots: Arc<Semaphore>,
+        pub(super) session_establishment_timeout: Duration,
+        pub(super) runtime_handle: tokio::runtime::Handle,
     }
 
     /// Type of endpoint opening a WebTransport connection.
@@ -124,10 +131,35 @@ impl<Side> Endpoint<Side> {
 }
 
 impl Endpoint<endpoint_side::Server> {
-    /// Constructs a *server* endpoint.
+    /// Creates a server endpoint.
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidInput`] if the pending session limit is zero or above
+    /// the supported maximum, or the session establishment timeout is unrepresentable. Automatic
+    /// expiry cleanup requires the endpoint's Tokio runtime to keep running.
     pub fn server(server_config: ServerConfig) -> std::io::Result<Self> {
         let endpoint_config = server_config.endpoint_config;
         let quic_config = server_config.quic_config;
+        let session_establishment_timeout = server_config.session_establishment_timeout;
+        let max_pending_sessions = server_config.max_pending_sessions;
+
+        if max_pending_sessions == 0 || max_pending_sessions > Semaphore::MAX_PERMITS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "max_pending_sessions must be between 1 and Semaphore::MAX_PERMITS",
+            ));
+        }
+
+        if Instant::now()
+            .checked_add(session_establishment_timeout)
+            .is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "session_establishment_timeout is not representable",
+            ));
+        }
+
+        let runtime_handle = tokio::runtime::Handle::current();
         let socket = server_config.bind_address_config.bind_socket()?;
         let runtime = Arc::new(TokioRuntime);
 
@@ -136,27 +168,73 @@ impl Endpoint<endpoint_side::Server> {
         Ok(Self {
             endpoint,
             side: endpoint_side::Server {
-                _marker: PhantomData,
+                pending_session_slots: Arc::new(Semaphore::new(max_pending_sessions)),
+                session_establishment_timeout,
+                runtime_handle,
             },
         })
     }
 
-    /// Get the next incoming connection attempt from a client.
+    /// Returns the next incoming connection attempt.
+    ///
+    /// The endpoint enforces its pending session limit and deadline after accepting. Excess
+    /// connections are refused immediately. Unpolled handles and futures expire automatically at
+    /// the deadline. Quinn separately bounds attempts waiting for this call; no deadline applies
+    /// to packet arrival. Once a [`SessionRequest`] is returned, the application owns the accept
+    /// or reject decision.
     pub async fn accept(&self) -> IncomingSession {
-        let quic_incoming = self
-            .endpoint
-            .accept()
-            .await
-            .expect("Endpoint cannot be closed");
+        loop {
+            let quic_incoming = self
+                .endpoint
+                .accept()
+                .await
+                .expect("Endpoint cannot be closed");
 
-        debug!("New incoming QUIC connection");
+            match Arc::clone(&self.side.pending_session_slots).try_acquire_owned() {
+                Ok(pending_session_permit) => {
+                    let remote_address = quic_incoming.remote_address();
+                    let remote_address_validated = quic_incoming.remote_address_validated();
 
-        IncomingSession(quic_incoming)
+                    let now = Instant::now();
+                    let Some(establishment_deadline) =
+                        now.checked_add(self.side.session_establishment_timeout)
+                    else {
+                        drop(pending_session_permit);
+                        quic_incoming.refuse();
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+
+                    let pending = PendingSession {
+                        _permit: pending_session_permit,
+                        state: PendingSessionState::Incoming(Box::new(quic_incoming)),
+                    };
+                    let attempt = SessionEstablishment::new(
+                        pending,
+                        establishment_deadline,
+                        &self.side.runtime_handle,
+                    );
+
+                    debug!("New incoming QUIC connection");
+                    return IncomingSession {
+                        attempt,
+                        remote_address,
+                        remote_address_validated,
+                    };
+                }
+                Err(_) => {
+                    debug!("Refusing incoming connection: pending session limit reached");
+                    quic_incoming.refuse();
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
     }
 
     /// Reloads the server configuration.
     ///
-    /// Useful for e.g. refreshing TLS certificates without disrupting existing connections.
+    /// Refreshes TLS and QUIC settings without disrupting existing connections. Reload preserves
+    /// both the session establishment timeout and the pending session limit.
     ///
     /// # Arguments
     ///
@@ -536,15 +614,92 @@ where
 type DynFutureIncomingSession =
     dyn Future<Output = Result<SessionRequest, ConnectionError>> + Send + Sync;
 
-/// [`IntoFuture`] for an in-progress incoming connection attempt.
+struct PendingSession {
+    _permit: OwnedSemaphorePermit,
+    state: PendingSessionState,
+}
+
+enum PendingSessionState {
+    Incoming(Box<quinn::Incoming>),
+    Establishing(IncomingSessionFuture),
+}
+
+struct SessionEstablishment {
+    pending: Arc<Mutex<Option<PendingSession>>>,
+    timer: JoinHandle<()>,
+    deadline: Instant,
+}
+
+impl SessionEstablishment {
+    fn new(
+        pending: PendingSession,
+        deadline: Instant,
+        runtime_handle: &tokio::runtime::Handle,
+    ) -> Self {
+        let pending = Arc::new(Mutex::new(Some(pending)));
+        let weak = Arc::downgrade(&pending);
+        let timer = runtime_handle.spawn(async move {
+            tokio::time::sleep_until(deadline).await;
+
+            let Some(pending) = weak.upgrade() else {
+                return;
+            };
+
+            let resources = pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+
+            drop(resources);
+        });
+
+        Self {
+            pending,
+            timer,
+            deadline,
+        }
+    }
+
+    fn take_pending(&self) -> Option<PendingSession> {
+        let pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+
+        self.timer.abort();
+        pending
+    }
+
+    fn expire(&self) -> Poll<Result<SessionRequest, ConnectionError>> {
+        let _pending = self.take_pending();
+
+        Poll::Ready(Err(ConnectionError::TimedOut))
+    }
+}
+
+impl Drop for SessionEstablishment {
+    fn drop(&mut self) {
+        let _pending = self.take_pending();
+    }
+}
+
+/// Represents a pending incoming session.
 ///
-/// Created by [`Endpoint::accept`].
-pub struct IncomingSession(quinn::Incoming);
+/// Holds one pending session slot and its absolute deadline. Endpoint admissions expire
+/// automatically even while unpolled. Expiry refuses the connection. Dropping the handle or
+/// calling [`retry`](Self::retry), [`refuse`](Self::refuse), or [`ignore`](Self::ignore) releases
+/// the slot. Retry, refuse, and ignore do nothing after expiry.
+pub struct IncomingSession {
+    attempt: SessionEstablishment,
+    remote_address: SocketAddr,
+    remote_address_validated: bool,
+}
 
 impl IncomingSession {
     /// The peer's UDP address.
     pub fn remote_address(&self) -> SocketAddr {
-        self.0.remote_address()
+        self.remote_address
     }
 
     /// Whether the socket address that is initiating this connection has been validated.
@@ -552,7 +707,20 @@ impl IncomingSession {
     /// This means that the sender of the initial packet has proved that they can receive traffic
     /// sent to `self.remote_address()`.
     pub fn remote_address_validated(&self) -> bool {
-        self.0.remote_address_validated()
+        self.remote_address_validated
+    }
+
+    fn into_incoming(self) -> Option<quinn::Incoming> {
+        if Instant::now() >= self.attempt.deadline {
+            return None;
+        }
+
+        let PendingSession { state, .. } = self.attempt.take_pending()?;
+
+        match state {
+            PendingSessionState::Incoming(incoming) => Some(*incoming),
+            PendingSessionState::Establishing(_) => unreachable!(),
+        }
     }
 
     /// Respond with a retry packet, requiring the client to retry with address validation
@@ -561,17 +729,23 @@ impl IncomingSession {
     ///
     /// If `remote_address_validated()` is true.
     pub fn retry(self) {
-        self.0.retry().expect("remote address already verified");
+        if let Some(incoming) = self.into_incoming() {
+            incoming.retry().expect("remote address already verified");
+        }
     }
 
     /// Reject this incoming connection attempt.
     pub fn refuse(self) {
-        self.0.refuse();
+        if let Some(incoming) = self.into_incoming() {
+            incoming.refuse();
+        }
     }
 
     /// Ignore this incoming connection attempt, not sending any packet in response.
     pub fn ignore(self) {
-        self.0.ignore();
+        if let Some(incoming) = self.into_incoming() {
+            incoming.ignore();
+        }
     }
 }
 
@@ -580,13 +754,21 @@ impl IntoFuture for IncomingSession {
     type Output = Result<SessionRequest, ConnectionError>;
 
     fn into_future(self) -> Self::IntoFuture {
-        IncomingSessionFuture::new(self.0)
+        let IncomingSession { attempt, .. } = self;
+
+        IncomingSessionFuture(Box::pin(attempt))
     }
 }
 
-/// [`Future`] for an in-progress incoming connection attempt.
+/// Represents a pending session establishment.
 ///
-/// Created by awaiting an [`IncomingSession`]
+/// Endpoint-created futures expire automatically even while unpolled or parked. Once a
+/// [`SessionRequest`] is returned, the application decides whether to accept or reject it.
+///
+/// Once the client's `ClientHello` has been processed, the server sends its HTTP/3 SETTINGS
+/// without waiting for the handshake to complete (0.5-RTT data), so that the client can send
+/// its session request one round trip sooner. Nothing is read from the client before the
+/// handshake completes.
 pub struct IncomingSessionFuture(Pin<Box<DynFutureIncomingSession>>);
 
 impl IncomingSessionFuture {
@@ -594,6 +776,8 @@ impl IncomingSessionFuture {
     ///
     /// The returned future resolves to a [`SessionRequest`] once the QUIC connection
     /// is established and the WebTransport session has been accepted.
+    ///
+    /// This standalone path bypasses endpoint limits and automatic expiry.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_incoming(quic_incoming: quinn::Incoming) -> Self {
@@ -607,24 +791,54 @@ impl IncomingSessionFuture {
     ///
     /// The returned future resolves to a [`SessionRequest`] once the QUIC connection
     /// is established and the WebTransport session has been accepted.
+    ///
+    /// This standalone path bypasses endpoint limits and automatic expiry.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_quic_connecting(quic_connecting: quinn::Connecting) -> Self {
-        Self(Box::pin(async move {
-            let quic_connection = quic_connecting.await?;
-            Self::accept(quic_connection).await
-        }))
+        Self(Box::pin(Self::accept_connecting(quic_connecting)))
     }
 
     fn new(quic_incoming: quinn::Incoming) -> Self {
         Self(Box::pin(async move {
-            let quic_connection = quic_incoming.await?;
-            Self::accept(quic_connection).await
+            Self::accept_connecting(quic_incoming.accept()?).await
         }))
     }
 
-    async fn accept(quic_connection: quinn::Connection) -> Result<SessionRequest, ConnectionError> {
-        let driver = Driver::init(quic_connection.clone());
+    /// Starts the HTTP/3 driver as soon as the client's whole `ClientHello` has been processed,
+    /// so that the server's SETTINGS leave with its first flight (0.5-RTT).
+    ///
+    /// A client must not send its extended CONNECT before it has the server's SETTINGS, so a
+    /// driver started only once the handshake completes costs every session one round trip.
+    ///
+    /// quinn takes the client's transport parameters, and so its stream limits, in the step in
+    /// which rustls writes the `ServerHello` and picks the ALPN. But it signals the handshake
+    /// data as soon as rustls knows the SNI, and a `ClientHello` that draws a
+    /// `HelloRetryRequest` and carries SNI makes it signal one round trip before that step. Such
+    /// a connection keeps the driver started after the handshake.
+    async fn accept_connecting(
+        mut quic_connecting: quinn::Connecting,
+    ) -> Result<SessionRequest, ConnectionError> {
+        if protocol_negotiated(quic_connecting.handshake_data().await?) {
+            match quic_connecting.into_0rtt() {
+                Ok((quic_connection, handshake)) => {
+                    return Self::accept(quic_connection, Some(handshake)).await;
+                }
+                Err(connecting) => quic_connecting = connecting,
+            }
+        }
+
+        Self::accept(quic_connecting.await?, None).await
+    }
+
+    async fn accept(
+        quic_connection: quinn::Connection,
+        handshake: Option<quinn::ZeroRttAccepted>,
+    ) -> Result<SessionRequest, ConnectionError> {
+        let driver = match handshake {
+            Some(handshake) => Driver::init_0rtt(quic_connection.clone(), handshake),
+            None => Driver::init(quic_connection.clone()),
+        };
 
         let _settings = driver.accept_settings().await.map_err(|driver_error| {
             ConnectionError::with_driver_error(driver_error, &quic_connection)
@@ -640,11 +854,70 @@ impl IncomingSessionFuture {
     }
 }
 
+/// Whether rustls has picked the application protocol, which it does as it writes the
+/// `ServerHello`: quinn applies the peer's transport parameters in that same step.
+fn protocol_negotiated(handshake_data: Box<dyn std::any::Any>) -> bool {
+    handshake_data
+        .downcast::<quinn::crypto::rustls::HandshakeData>()
+        .is_ok_and(|handshake_data| handshake_data.protocol.is_some())
+}
+
 impl Future for IncomingSessionFuture {
     type Output = Result<SessionRequest, ConnectionError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         Future::poll(self.0.as_mut(), cx)
+    }
+}
+
+impl Future for SessionEstablishment {
+    type Output = Result<SessionRequest, ConnectionError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+
+        if Instant::now() >= this.deadline {
+            return this.expire();
+        }
+
+        if Pin::new(&mut this.timer).poll(cx).is_ready() {
+            return this.expire();
+        }
+
+        let mut pending_guard = this
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(mut pending) = pending_guard.take() else {
+            drop(pending_guard);
+
+            return this.expire();
+        };
+
+        let mut future = match pending.state {
+            PendingSessionState::Incoming(incoming) => IncomingSessionFuture::new(*incoming),
+            PendingSessionState::Establishing(future) => future,
+        };
+
+        let result = Pin::new(&mut future).poll(cx);
+
+        match result {
+            Poll::Pending => {
+                pending.state = PendingSessionState::Establishing(future);
+                *pending_guard = Some(pending);
+                Poll::Pending
+            }
+            Poll::Ready(result) => {
+                drop(pending_guard);
+                this.timer.abort();
+
+                if Instant::now() >= this.deadline {
+                    return Poll::Ready(Err(ConnectionError::TimedOut));
+                }
+
+                Poll::Ready(result)
+            }
+        }
     }
 }
 
@@ -805,24 +1078,61 @@ impl SessionRequest {
 #[cfg(all(test, feature = "self-signed"))]
 mod tests {
     use super::*;
+    use crate::config::DnsLookupFuture;
+    use crate::driver::streams::connect;
+    use crate::driver::streams::settings::RemoteSettingsStream;
+    use crate::driver::streams::Stream;
+    use crate::driver::DriverError;
     use crate::tls::client::build_default_tls_config;
+    use crate::tls::client::ServerHashVerification;
     use crate::tls::Identity;
+    use crate::tls::Sha256Digest;
     use rustls::pki_types::CertificateDer;
     use rustls::RootCertStore;
+    use std::net::IpAddr;
+    use std::net::Ipv4Addr;
     use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout as io_timeout;
+    use wtransport_proto::settings::SettingId;
+
+    #[tokio::test]
+    async fn dropping_driver_with_incomplete_stream_closes_quic_connection() {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+        let driver = Driver::init(server);
+
+        let mut incomplete = client.open_uni().await.unwrap();
+        incomplete.write_all(&[0x40]).await.unwrap();
+
+        // SETTINGS on a later stream proves the driver accepted the incomplete one.
+        let mut control = client.open_uni().await.unwrap();
+        control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+        driver.accept_settings().await.unwrap();
+        assert!(client.close_reason().is_none());
+
+        drop(driver);
+        assert!(matches!(
+            client.closed().await,
+            quinn::ConnectionError::ApplicationClosed(_)
+        ));
+    }
 
     #[tokio::test]
     async fn client_can_read_connect_response_headers() {
         let identity = Identity::self_signed(["localhost"]).unwrap();
         let hash = identity.certificate_chain().as_slice()[0].hash();
         let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
-        let server = Endpoint::server(
-            ServerConfig::builder()
-                .with_bind_address(loopback)
-                .with_identity(identity)
-                .build(),
-        )
-        .unwrap();
+
+        let mut config = ServerConfig::builder()
+            .with_bind_address(loopback)
+            .with_identity(identity)
+            .build();
+
+        config.set_session_establishment_timeout(Duration::from_millis(300));
+        config.set_max_pending_sessions(1);
+
+        let server = Endpoint::server(config).unwrap();
+
         let client = Endpoint::client(
             ClientConfig::builder()
                 .with_bind_address(loopback)
@@ -830,6 +1140,7 @@ mod tests {
                 .build(),
         )
         .unwrap();
+
         let url = format!("https://{}", server.local_addr().unwrap());
 
         for expected in [Some("example"), None] {
@@ -847,16 +1158,35 @@ mod tests {
                 .await
                 .unwrap();
 
-            assert!(server_connection.unwrap().response_headers().is_none());
+            let server_connection = server_connection.unwrap();
+            assert!(server_connection.response_headers().is_none());
+            assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+
             let client_connection = client_connection.unwrap();
             let headers = client_connection.response_headers().unwrap();
             assert_eq!(headers.get(":status").map(String::as_str), Some("200"));
             assert_eq!(headers.get("x-session-id").map(String::as_str), expected);
+
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_millis(600)).await;
+            tokio::time::resume();
+
+            let datagram = io_timeout(utils::IO_TIMEOUT, async {
+                client_connection.send_datagram(b"ok").unwrap();
+                server_connection.receive_datagram().await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(datagram.payload().as_ref(), b"ok");
         }
     }
 
-    #[tokio::test]
-    async fn dropping_driver_before_settings_closes_quic_connection() {
+    /// Connects a plain QUIC client to a server [`Endpoint`], returning the server's and
+    /// the client's side of the connection.
+    async fn quic_connection_pair(
+        transport_config: quinn::TransportConfig,
+    ) -> (quinn::Connection, quinn::Connection) {
         let identity = Identity::self_signed(["localhost"]).unwrap();
 
         let mut root_store = RootCertStore::empty();
@@ -875,10 +1205,6 @@ mod tests {
         .unwrap();
         let server_address = server.local_addr().unwrap();
 
-        let mut transport_config = quinn::TransportConfig::default();
-        transport_config.max_concurrent_uni_streams(0u32.into());
-        transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
-
         let tls_config = build_default_tls_config(Arc::new(root_store), None);
         let mut client_config = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap(),
@@ -889,8 +1215,24 @@ mod tests {
         client.set_default_client_config(client_config);
 
         let connecting = client.connect(server_address, "localhost").unwrap();
-        let quic_connection = server.accept().await.0.await.unwrap();
+        let quic_connection = server
+            .accept()
+            .await
+            .into_incoming()
+            .unwrap()
+            .await
+            .unwrap();
         let client_connection = connecting.await.unwrap();
+
+        (quic_connection, client_connection)
+    }
+
+    #[tokio::test]
+    async fn dropping_driver_before_settings_closes_quic_connection() {
+        let mut transport_config = quinn::TransportConfig::default();
+        transport_config.max_concurrent_uni_streams(0u32.into());
+        transport_config.keep_alive_interval(Some(Duration::from_millis(200)));
+        let (quic_connection, client_connection) = quic_connection_pair(transport_config).await;
 
         let driver = Driver::init(quic_connection.clone());
         drop(driver);
@@ -901,5 +1243,898 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn connect_resumes_close_capsule_after_cancelled_read() {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        // DATA carrying CLOSE_WEBTRANSPORT_SESSION with code 42 and reason "ok".
+        let frame = [0x00, 9, 0x68, 0x43, 6, 0, 0, 0, 42, b'o', b'k'];
+        for split in 1..frame.len() {
+            let (mut send, _recv) = client.open_bi().await.unwrap();
+            send.write_all(&frame[..split]).await.unwrap();
+
+            let stream = Stream::accept_bi(&server).await.unwrap().upgrade();
+            let request = SessionRequestProto::new("https://localhost/").unwrap();
+            let mut session = stream.into_session(request);
+            let mut capsule_read = std::pin::pin!(connect::read_capsules(&mut session));
+
+            tokio::select! {
+                biased;
+                error = &mut capsule_read => panic!("unexpected close at byte {split}: {error:?}"),
+                () = std::future::ready(()) => {}
+            }
+
+            send.write_all(&frame[split..]).await.unwrap();
+            send.finish().unwrap();
+
+            let DriverError::ApplicationClosed(close) = capsule_read.await else {
+                panic!("expected application close at split {split}");
+            };
+            assert_eq!(close.code(), VarInt::from_u32(42));
+            assert_eq!(close.reason(), b"ok");
+        }
+    }
+
+    #[tokio::test]
+    async fn control_resumes_settings_after_cancelled_read() {
+        let (server, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+
+        // Control stream and SETTINGS header. The payload alone looks like empty HEADERS.
+        let mut send = client.open_uni().await.unwrap();
+        send.write_all(&[0x00, 0x04, 0x02]).await.unwrap();
+
+        let stream = Stream::accept_uni(&server)
+            .await
+            .unwrap()
+            .upgrade()
+            .await
+            .unwrap();
+        let mut control = RemoteSettingsStream::empty();
+        let mut watcher = control.subscribe();
+        control.set_stream(stream);
+
+        tokio::select! {
+            biased;
+            error = control.run() => panic!("unexpected close before payload: {error:?}"),
+            () = std::future::ready(()) => {}
+        }
+
+        send.write_all(&[0x01, 0x00]).await.unwrap();
+
+        let settings = tokio::select! {
+            error = control.run() => panic!("unexpected close: {error:?}"),
+            settings = watcher.accept_settings() => settings.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing SETTINGS"),
+        };
+
+        assert_eq!(
+            settings.get(SettingId::QPackMaxTableCapacity),
+            Some(VarInt::from_u32(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn establishment_timeout_closes_stalled_pre_settings_connection() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_millis(500), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+
+        let (result, client_connection) = io_timeout(utils::IO_TIMEOUT, async {
+            tokio::join!(async { server.accept().await.await }, async {
+                connecting.await.unwrap()
+            })
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+        assert!(io_timeout(utils::IO_TIMEOUT, client_connection.closed())
+            .await
+            .is_ok());
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn establishment_timeout_closes_settings_only_connection_with_keepalive() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_millis(500), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+
+        let (result, (client_connection, _control)) = io_timeout(utils::IO_TIMEOUT, async {
+            tokio::join!(async { server.accept().await.await }, async {
+                let connection = connecting.await.unwrap();
+                let mut control = connection.open_uni().await.unwrap();
+                control.write_all(&[0x00, 0x04, 0x00]).await.unwrap();
+                (connection, control)
+            })
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+        assert!(io_timeout(utils::IO_TIMEOUT, client_connection.closed())
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_session_limit_refuses_excess_connection() {
+        let (server, address, client) = utils::setup_server_and_quic_client(utils::IO_TIMEOUT, 1);
+
+        let _first = client.connect(address, "localhost").unwrap();
+        let first_incoming = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+
+        assert_eq!(server.side.pending_session_slots.available_permits(), 0);
+
+        let excess = client.connect(address, "localhost").unwrap();
+
+        let excess_result = tokio::select! {
+            result = excess => result,
+            _ = server.accept() => panic!("accepted above limit"),
+            _ = tokio::time::sleep(utils::IO_TIMEOUT) => panic!("timeout waiting for refusal"),
+        };
+
+        assert!(matches!(
+            excess_result,
+            Err(quinn::ConnectionError::ConnectionClosed(close))
+                if close.error_code == quinn::TransportErrorCode::CONNECTION_REFUSED
+        ));
+
+        drop(first_incoming);
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn establishment_error_releases_pending_session_slot() {
+        let (server, address, client) = utils::setup_server_and_quic_client(utils::IO_TIMEOUT, 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+
+        let (result, _connection) = io_timeout(utils::IO_TIMEOUT, async {
+            tokio::join!(async { server.accept().await.await }, async {
+                let connection = connecting.await.unwrap();
+                connection.close(quinn::VarInt::from_u32(42), b"bye");
+                connection
+            })
+        })
+        .await
+        .unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn expired_handle_releases_pending_session_slot_before_poll() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_secs(1), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+        let incoming = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+
+        assert_eq!(server.side.pending_session_slots.available_permits(), 0);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(1)).await;
+        let _slot = io_timeout(
+            Duration::from_secs(2),
+            server.side.pending_session_slots.acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(incoming.await, Err(ConnectionError::TimedOut)));
+
+        tokio::time::resume();
+        drop(connecting);
+    }
+
+    #[tokio::test]
+    async fn expired_unpolled_future_releases_pending_session_slot_before_poll() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_secs(1), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+        let incoming = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+        let future = incoming.into_future();
+
+        assert_eq!(server.side.pending_session_slots.available_permits(), 0);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(1)).await;
+        let _slot = io_timeout(
+            Duration::from_secs(2),
+            server.side.pending_session_slots.acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert!(matches!(future.await, Err(ConnectionError::TimedOut)));
+
+        tokio::time::resume();
+        drop(connecting);
+    }
+
+    #[tokio::test]
+    async fn parked_stalled_future_closes_peer_and_releases_slot_without_poll() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_millis(500), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+        let incoming = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+        let mut future = incoming.into_future();
+
+        let client_connection = io_timeout(utils::IO_TIMEOUT, async {
+            tokio::select! {
+                biased;
+                result = &mut future => {
+                    panic!("unexpected early result: {:?}", result.err())
+                }
+                result = connecting => result.unwrap(),
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(io_timeout(utils::IO_TIMEOUT, client_connection.closed())
+            .await
+            .is_ok());
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+
+        let result = io_timeout(utils::IO_TIMEOUT, &mut future).await.unwrap();
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+    }
+
+    #[tokio::test]
+    async fn server_rejects_unrepresentable_timeout() {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let mut config = ServerConfig::builder()
+            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_identity(identity)
+            .build();
+
+        config.set_session_establishment_timeout(Duration::MAX);
+
+        let result = Endpoint::server(config);
+        assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput));
+    }
+
+    #[tokio::test]
+    async fn server_rejects_invalid_pending_limits() {
+        for max_pending_sessions in [0, Semaphore::MAX_PERMITS + 1] {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let mut config = ServerConfig::builder()
+                .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .with_identity(identity)
+                .build();
+
+            config.set_max_pending_sessions(max_pending_sessions);
+
+            let result = Endpoint::server(config);
+            assert!(
+                matches!(result, Err(error) if error.kind() == std::io::ErrorKind::InvalidInput)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_releases_pending_session_slot() {
+        let (server, address, client) = utils::setup_server_and_quic_client(Duration::ZERO, 1);
+
+        let _connecting = client.connect(address, "localhost").unwrap();
+        let incoming = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+
+        assert!(matches!(incoming.await, Err(ConnectionError::TimedOut)));
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_and_ignore_release_pending_session_slots() {
+        let (server, address, client) = utils::setup_server_and_quic_client(utils::IO_TIMEOUT, 1);
+
+        let _connecting = client.connect(address, "localhost").unwrap();
+        let first = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+        first.retry();
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+
+        let second = io_timeout(utils::IO_TIMEOUT, server.accept())
+            .await
+            .unwrap();
+        second.ignore();
+        assert_eq!(server.side.pending_session_slots.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn expiry_timer_survives_accept_runtime_shutdown() {
+        let (server, address, client) =
+            utils::setup_server_and_quic_client(Duration::from_secs(1), 1);
+
+        let connecting = client.connect(address, "localhost").unwrap();
+        let (server, incoming) = tokio::task::spawn_blocking(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let incoming = runtime.block_on(async { server.accept().await });
+            drop(runtime);
+
+            (server, incoming)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(server.side.pending_session_slots.available_permits(), 0);
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(1) + Duration::from_millis(1)).await;
+        let _slot = io_timeout(
+            Duration::from_secs(2),
+            server.side.pending_session_slots.acquire(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        let result = io_timeout(utils::IO_TIMEOUT, incoming).await.unwrap();
+        assert!(matches!(result, Err(ConnectionError::TimedOut)));
+
+        tokio::time::resume();
+        drop(connecting);
+    }
+
+    #[tokio::test]
+    async fn abort_preserves_quic_code_and_binary_reason() {
+        let (server, client) = utils::session_pair().await;
+
+        server.abort(VarInt::MAX, b"\xff");
+        let error = io_timeout(utils::IO_TIMEOUT, client.closed())
+            .await
+            .unwrap();
+
+        let ConnectionError::ApplicationClosed(close) = error else {
+            panic!("expected a QUIC application close, got {error:?}");
+        };
+        assert_eq!(close.code(), VarInt::MAX);
+        assert_eq!(close.reason(), b"\xff");
+    }
+
+    #[tokio::test]
+    async fn close_sends_code_and_reason_in_capsule() {
+        let (server, client) = utils::session_pair().await;
+
+        server.close(42, "bye");
+
+        utils::assert_session_close(&client, 42, "bye").await;
+    }
+
+    #[tokio::test]
+    async fn immediate_close_survives_dropping_the_last_handle() {
+        let (server, client) = utils::session_pair().await;
+
+        client.close(3, "violation");
+        drop(client);
+
+        utils::assert_session_close(&server, 3, "violation").await;
+    }
+
+    #[tokio::test]
+    async fn first_close_wins_across_clones() {
+        let (server, client) = utils::session_pair().await;
+
+        client.clone().close(1, "first");
+        client.close(2, "second");
+
+        utils::assert_session_close(&server, 1, "first").await;
+    }
+
+    #[tokio::test]
+    async fn close_truncates_the_peer_reason_at_a_character_boundary() {
+        let (server, client) = utils::session_pair().await;
+        let prefix = "a".repeat(1023);
+
+        server.close(u32::MAX, format!("{prefix}é"));
+
+        utils::assert_session_close(&client, u32::MAX, &prefix).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_reports_local_closure_to_the_initiator() {
+        let (_server, client) = utils::session_pair().await;
+
+        client.close(7, "bye");
+
+        io_timeout(utils::IO_TIMEOUT, async {
+            let (bi, uni, datagram) = tokio::join!(
+                client.accept_bi(),
+                client.accept_uni(),
+                client.receive_datagram()
+            );
+
+            assert!(matches!(bi, Err(ConnectionError::LocallyClosed)), "{bi:?}");
+            assert!(matches!(uni, Err(ConnectionError::LocallyClosed)));
+            assert!(matches!(datagram, Err(ConnectionError::LocallyClosed)));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_peer_fin() {
+        let mut session = utils::read_close_capsule().await;
+        tokio::time::pause();
+        assert!(io_timeout(Duration::from_secs(1), session.client.closed())
+            .await
+            .is_err());
+        tokio::time::resume();
+
+        session.send.finish().unwrap();
+
+        session.assert_no_error_close_before_timeout().await;
+    }
+
+    #[tokio::test]
+    async fn close_accepts_peer_reset() {
+        let mut session = utils::read_close_capsule().await;
+
+        session.send.reset(0u32.into()).unwrap();
+
+        session.assert_no_error_close_before_timeout().await;
+    }
+
+    #[tokio::test]
+    async fn close_times_out_on_silent_peer() {
+        let session = utils::read_close_capsule().await;
+        tokio::time::pause();
+
+        assert!(io_timeout(Duration::from_secs(1), session.client.closed())
+            .await
+            .is_err());
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        let result = io_timeout(Duration::from_millis(10), session.client.closed()).await;
+        assert!(matches!(result, Ok(quinn::ConnectionError::LocallyClosed)));
+    }
+
+    mod utils {
+        use super::*;
+
+        pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+        pub(super) struct ClosingSession {
+            pub(super) client: quinn::Connection,
+            peer: quinn::Connection,
+            pub(super) send: quinn::SendStream,
+        }
+
+        impl ClosingSession {
+            pub(super) async fn assert_no_error_close_before_timeout(&self) {
+                let error = io_timeout(Duration::from_secs(1), self.peer.closed())
+                    .await
+                    .unwrap();
+                let quinn::ConnectionError::ApplicationClosed(close) = error else {
+                    panic!("expected an H3_NO_ERROR close, got {error:?}");
+                };
+
+                assert_eq!(close.error_code, varint_w2q(ErrorCode::NoError.to_code()));
+            }
+        }
+
+        pub(super) async fn read_close_capsule() -> ClosingSession {
+            io_timeout(IO_TIMEOUT, async {
+                let (peer, client) = quic_connection_pair(quinn::TransportConfig::default()).await;
+                let driver = Arc::new(Driver::init(client.clone()));
+                let request = SessionRequestProto::new("https://localhost/").unwrap();
+                let stream = driver.open_session(request).await.unwrap();
+                driver.register_session(stream).await.unwrap();
+
+                driver.close_session(3, "");
+                let (send, mut recv) = peer.accept_bi().await.unwrap();
+                let frame = recv.read_to_end(64).await.unwrap();
+                assert_eq!(frame, [0, 7, 0x68, 0x43, 4, 0, 0, 0, 3]);
+
+                ClosingSession { client, peer, send }
+            })
+            .await
+            .unwrap()
+        }
+
+        pub(super) async fn session_pair() -> (Connection, Connection) {
+            let (server, client) = setup_endpoints(IO_TIMEOUT, 1);
+            let url = format!("https://{}", server.local_addr().unwrap());
+            let accept = async { server.accept().await.await.unwrap().accept().await.unwrap() };
+            let (server, client) = io_timeout(IO_TIMEOUT, async {
+                tokio::join!(accept, client.connect(url))
+            })
+            .await
+            .unwrap();
+
+            (server, client.unwrap())
+        }
+
+        pub(super) async fn assert_session_close(conn: &Connection, code: u32, reason: &str) {
+            let result = io_timeout(IO_TIMEOUT, conn.accept_bi()).await.unwrap();
+            let Err(ConnectionError::ApplicationClosed(close)) = result else {
+                panic!("expected a session close, got {result:?}");
+            };
+
+            assert_eq!(close.code(), VarInt::from_u32(code));
+            assert_eq!(close.reason(), reason.as_bytes());
+        }
+
+        pub(super) fn setup_server_and_quic_client(
+            timeout: Duration,
+            max_pending_sessions: usize,
+        ) -> (Endpoint<endpoint_side::Server>, SocketAddr, quinn::Endpoint) {
+            let (server, client) = setup_endpoints(timeout, max_pending_sessions);
+            let address = server.local_addr().unwrap();
+
+            (server, address, client.endpoint)
+        }
+
+        fn setup_endpoints(
+            timeout: Duration,
+            max_pending_sessions: usize,
+        ) -> (
+            Endpoint<endpoint_side::Server>,
+            Endpoint<endpoint_side::Client>,
+        ) {
+            let identity = Identity::self_signed(["localhost"]).unwrap();
+            let hash = identity.certificate_chain().as_slice()[0].hash();
+            let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+
+            let client = Endpoint::client(
+                ClientConfig::builder()
+                    .with_bind_address(loopback)
+                    .with_server_certificate_hashes([hash])
+                    .keep_alive_interval(Some(Duration::from_millis(100)))
+                    .build(),
+            )
+            .unwrap();
+
+            let mut config = ServerConfig::builder()
+                .with_bind_address(loopback)
+                .with_identity(identity)
+                .build();
+
+            config.set_session_establishment_timeout(timeout);
+            config.set_max_pending_sessions(max_pending_sessions);
+
+            let server = Endpoint::server(config).unwrap();
+
+            (server, client)
+        }
+    }
+
+    /// Where the test endpoints bind. On macOS a dual-stack socket on `[::]:0` and an IPv4
+    /// socket on `127.0.0.1:0` can get the same port, and the proxy's datagrams then reach the
+    /// IPv4 socket only.
+    const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+    /// How long the proxy holds each datagram, each way: far longer than a busy machine takes
+    /// for one step, so that no datagram is counted in the wrong round trip.
+    const DELAY: Duration = Duration::from_millis(100);
+
+    #[derive(Default)]
+    struct Rounds {
+        to_server: u32,
+        to_client: u32,
+        first_flight: usize,
+    }
+
+    /// A UDP proxy on loopback between one client and a server, which numbers the round trips
+    /// by the order of the datagrams alone: a client datagram belongs to the round trip after
+    /// the last one whose server datagrams reached the client, and a server datagram to the
+    /// last round trip whose client datagrams reached the server. So the count does not depend
+    /// on how long the machine takes for each step.
+    struct RoundTripProxy {
+        address: SocketAddr,
+        rounds: Arc<Mutex<Rounds>>,
+    }
+
+    impl RoundTripProxy {
+        /// `hold` holds the client datagram of that index that much longer; the datagrams
+        /// after it wait behind it.
+        async fn start(server: SocketAddr, hold: Option<(usize, Duration)>) -> Self {
+            let outside = Arc::new(UdpSocket::bind(LOOPBACK).await.unwrap());
+            let inside = Arc::new(UdpSocket::bind(LOOPBACK).await.unwrap());
+            inside.connect(server).await.unwrap();
+            let address = outside.local_addr().unwrap();
+            let rounds = Arc::new(Mutex::new(Rounds::default()));
+            let client = Arc::new(Mutex::new(None::<SocketAddr>));
+
+            let (up, mut up_queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn({
+                let (outside, rounds, client) = (outside.clone(), rounds.clone(), client.clone());
+                async move {
+                    let mut buffer = vec![0; 65_536];
+                    for index in 0.. {
+                        let Ok((len, from)) = outside.recv_from(&mut buffer).await else {
+                            break;
+                        };
+                        *client.lock().unwrap() = Some(from);
+                        let mut rounds = rounds.lock().unwrap();
+                        let round = rounds.to_client + 1;
+                        rounds.first_flight += usize::from(round == 1);
+                        let held = match hold {
+                            Some((at, more)) if at == index => more,
+                            _ => Duration::ZERO,
+                        };
+                        let _ =
+                            up.send((Instant::now() + DELAY + held, round, buffer[..len].to_vec()));
+                    }
+                }
+            });
+            tokio::spawn({
+                let (inside, rounds) = (inside.clone(), rounds.clone());
+                async move {
+                    while let Some((at, round, datagram)) = up_queue.recv().await {
+                        tokio::time::sleep_until(at).await;
+                        let _ = inside.send(&datagram).await;
+                        let mut rounds = rounds.lock().unwrap();
+                        rounds.to_server = rounds.to_server.max(round);
+                    }
+                }
+            });
+
+            let (down, mut down_queue) = tokio::sync::mpsc::unbounded_channel();
+            tokio::spawn({
+                let rounds = rounds.clone();
+                async move {
+                    let mut buffer = vec![0; 65_536];
+                    while let Ok(len) = inside.recv(&mut buffer).await {
+                        let round = rounds.lock().unwrap().to_server;
+                        let _ = down.send((Instant::now() + DELAY, round, buffer[..len].to_vec()));
+                    }
+                }
+            });
+            tokio::spawn({
+                let rounds = rounds.clone();
+                async move {
+                    while let Some((at, round, datagram)) = down_queue.recv().await {
+                        tokio::time::sleep_until(at).await;
+                        let Some(client) = *client.lock().unwrap() else {
+                            continue;
+                        };
+                        let _ = outside.send_to(&datagram, client).await;
+                        let mut rounds = rounds.lock().unwrap();
+                        rounds.to_client = rounds.to_client.max(round);
+                    }
+                }
+            });
+
+            Self { address, rounds }
+        }
+
+        /// The last round trip whose server datagrams reached the client.
+        fn round(&self) -> u32 {
+            self.rounds.lock().unwrap().to_client
+        }
+
+        /// How many datagrams the client sent in its first round trip.
+        fn first_flight(&self) -> usize {
+            self.rounds.lock().unwrap().first_flight
+        }
+    }
+
+    #[derive(Debug)]
+    struct Resolve(SocketAddr);
+
+    impl DnsResolver for Resolve {
+        fn resolve(&self, _host: &str) -> Pin<Box<dyn DnsLookupFuture>> {
+            let address = self.0;
+            Box::pin(async move { Ok(Some(address)) })
+        }
+    }
+
+    fn test_server() -> (Endpoint<endpoint_side::Server>, Sha256Digest) {
+        let identity = Identity::self_signed(["localhost"]).unwrap();
+        let hash = identity.certificate_chain().as_slice()[0].hash();
+        let server = Endpoint::server(
+            ServerConfig::builder()
+                .with_bind_address(LOOPBACK)
+                .with_identity(identity)
+                .build(),
+        )
+        .unwrap();
+        (server, hash)
+    }
+
+    fn client_tls(hash: Sha256Digest) -> rustls::ClientConfig {
+        build_default_tls_config(
+            Arc::new(RootCertStore::empty()),
+            Some(Arc::new(ServerHashVerification::new([hash]))),
+        )
+    }
+
+    /// A key exchange group the server's crypto provider does not support (secp521r1).
+    #[derive(Debug)]
+    struct UnsupportedGroup;
+
+    static UNSUPPORTED_GROUP: UnsupportedGroup = UnsupportedGroup;
+
+    impl rustls::crypto::SupportedKxGroup for UnsupportedGroup {
+        fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+            Ok(Box::new(UnsupportedShare))
+        }
+
+        fn name(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    struct UnsupportedShare;
+
+    impl rustls::crypto::ActiveKeyExchange for UnsupportedShare {
+        fn complete(
+            self: Box<Self>,
+            _peer_public_key: &[u8],
+        ) -> Result<rustls::crypto::SharedSecret, rustls::Error> {
+            Err(rustls::Error::General("never selected".into()))
+        }
+
+        fn pub_key(&self) -> &[u8] {
+            &[4; 133]
+        }
+
+        fn group(&self) -> rustls::NamedGroup {
+            rustls::NamedGroup::secp521r1
+        }
+    }
+
+    /// A client whose first `ClientHello` draws a `HelloRetryRequest`: it lists first a group
+    /// the server does not support and sends its only key share for it.
+    fn retry_tls(hash: Sha256Digest) -> rustls::ClientConfig {
+        let mut provider =
+            rustls::crypto::CryptoProvider::clone(client_tls(hash.clone()).crypto_provider());
+        provider
+            .kx_groups
+            .retain(|group| group.name() == rustls::NamedGroup::X25519);
+        provider.kx_groups.insert(0, &UNSUPPORTED_GROUP);
+
+        let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(ServerHashVerification::new([hash])))
+            .with_no_client_auth();
+        tls.alpn_protocols = [crate::tls::WEBTRANSPORT_ALPN.to_vec()].to_vec();
+        tls
+    }
+
+    async fn accept_session(server: &Endpoint<endpoint_side::Server>) -> Connection {
+        server.accept().await.await.unwrap().accept().await.unwrap()
+    }
+
+    /// Opens a session through `proxy` to `localhost`, so that the `ClientHello` carries SNI,
+    /// while `accept` accepts it on the server; returns the round trip in which the client
+    /// got the server's response.
+    async fn open_session<F>(tls: rustls::ClientConfig, proxy: &RoundTripProxy, accept: F) -> u32
+    where
+        F: Future<Output = Connection>,
+    {
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_address(LOOPBACK)
+                .with_custom_tls(tls)
+                .dns_resolver(Resolve(proxy.address))
+                .build(),
+        )
+        .unwrap();
+        let url = format!("https://localhost:{}", proxy.address.port());
+
+        let connect = async {
+            let connection = client.connect(url).await.unwrap();
+            (connection, proxy.round())
+        };
+        let (_server_connection, (_client_connection, round)) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(accept, connect)
+            })
+            .await
+            .expect("no session opened in 5 s");
+
+        round
+    }
+
+    #[tokio::test]
+    async fn session_opens_in_two_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let round = open_session(client_tls(hash), &proxy, accept_session(&server)).await;
+
+        assert_eq!(round, 2);
+    }
+
+    // quinn takes the client's stream limits from its transport parameters only once the whole
+    // ClientHello is in: a driver started on the first of two datagrams would find no limit.
+    #[tokio::test]
+    async fn client_hello_in_two_datagrams_held_apart_opens_in_two_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(
+            server.local_addr().unwrap(),
+            Some((1, Duration::from_millis(200))),
+        )
+        .await;
+        let mut tls = client_tls(hash);
+        tls.alpn_protocols
+            .extend((0..6).map(|index| vec![b'a' + index; 200]));
+
+        let round = open_session(tls, &proxy, accept_session(&server)).await;
+
+        assert_eq!(proxy.first_flight(), 2);
+        assert_eq!(round, 2);
+    }
+
+    // The retry costs one round trip, and the driver starts once the handshake completes, as
+    // it did before 0.5-RTT.
+    #[tokio::test]
+    async fn client_hello_drawing_a_retry_with_sni_opens_in_four_round_trips() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let round = open_session(retry_tls(hash), &proxy, accept_session(&server)).await;
+
+        assert_eq!(round, 4);
+    }
+
+    // A connection turned to 0.5-RTT on the first ClientHello of a client that draws a retry
+    // and sends SNI has no stream limit yet, and the second ClientHello raises the limits
+    // without waking the driver's opener: the control stream must still open once the
+    // handshake completes.
+    #[tokio::test]
+    async fn control_stream_opens_after_a_missed_stream_limit_wake_up() {
+        let (server, hash) = test_server();
+        let proxy = RoundTripProxy::start(server.local_addr().unwrap(), None).await;
+
+        let accept = async {
+            let mut quic_connecting = server
+                .accept()
+                .await
+                .into_incoming()
+                .unwrap()
+                .accept()
+                .unwrap();
+            let handshake_data = quic_connecting
+                .handshake_data()
+                .await
+                .unwrap()
+                .downcast::<quinn::crypto::rustls::HandshakeData>()
+                .unwrap();
+            assert_eq!(handshake_data.server_name.as_deref(), Some("localhost"));
+            assert_eq!(handshake_data.protocol, None);
+
+            let Ok((quic_connection, handshake)) = quic_connecting.into_0rtt() else {
+                panic!("a server connection is always converted into 0.5-RTT");
+            };
+            IncomingSessionFuture::accept(quic_connection, Some(handshake))
+                .await
+                .unwrap()
+                .accept()
+                .await
+                .unwrap()
+        };
+
+        let round = open_session(retry_tls(hash), &proxy, accept).await;
+
+        assert_eq!(round, 4);
     }
 }

@@ -138,12 +138,25 @@ pub enum Ipv6DualStackConfig {
 /// Invalid idle timeout.
 pub struct InvalidIdleTimeout;
 
-/// Server configuration.
+/// Configures the WebTransport server.
 ///
-/// You can create an instance of `ServerConfig` using its builder pattern by calling
-/// the [`builder()`](Self::builder) method.
-/// Once you have an instance, you can further customize it by chaining method calls
-/// to set various configuration options.
+/// Use [`builder()`](Self::builder) to construct a server configuration.
+///
+/// ## Pending Session Limits
+///
+/// Servers bound pending session attempts by default, even with keepalive enabled. Excess
+/// connections are refused immediately. Expired attempts time out, while established sessions
+/// are unaffected. Quinn separately bounds incoming attempts waiting for
+/// [`Endpoint::accept`](crate::Endpoint::accept). No deadline applies to packet arrival. Once a
+/// [`SessionRequest`](crate::endpoint::SessionRequest) is delivered, the application owns the
+/// accept or reject decision. Configure
+/// [`set_session_establishment_timeout`](Self::set_session_establishment_timeout) and
+/// [`set_max_pending_sessions`](Self::set_max_pending_sessions) after
+/// [`build()`](ServerConfigBuilder::build) and before [`Endpoint::server`](crate::Endpoint::server).
+/// Their defaults are
+/// [`DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT`](Self::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT) and
+/// [`DEFAULT_MAX_PENDING_SESSIONS`](Self::DEFAULT_MAX_PENDING_SESSIONS).
+/// [`Endpoint::reload_config`](crate::Endpoint::reload_config) preserves both.
 ///
 /// ## Configuration Builder States
 ///
@@ -241,14 +254,87 @@ pub struct ServerConfig {
     pub(crate) bind_address_config: BindAddressConfig,
     pub(crate) endpoint_config: quinn::EndpointConfig,
     pub(crate) quic_config: quinn::ServerConfig,
+    pub(crate) session_establishment_timeout: Duration,
+    pub(crate) max_pending_sessions: usize,
 }
 
 impl ServerConfig {
+    /// Specifies the default session establishment timeout.
+    ///
+    /// This is the default value of [`Self::session_establishment_timeout`].
+    pub const DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// Specifies the default pending session limit.
+    ///
+    /// This is the default value of [`Self::max_pending_sessions`].
+    pub const DEFAULT_MAX_PENDING_SESSIONS: usize = 1024;
+
     /// Creates a builder to build up the server configuration.
     ///
     /// For more information, see the [`ServerConfigBuilder`] documentation.
     pub fn builder() -> ServerConfigBuilder<states::WantsBindAddress> {
         ServerConfigBuilder::default()
+    }
+
+    /// Returns the session establishment timeout.
+    ///
+    /// The deadline starts at [`Endpoint::accept`](crate::Endpoint::accept) admission and ends
+    /// when a [`SessionRequest`](crate::endpoint::SessionRequest) is returned. Zero times out
+    /// immediately. Endpoint admissions expire automatically even while unpolled. A timeout
+    /// refuses before the QUIC handshake or closes the QUIC connection during setup. Endpoints
+    /// fix this value at construction. Reload preserves it. Defaults to
+    /// [`Self::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT`].
+    ///
+    /// See [`Self::max_pending_sessions`] for an example.
+    pub fn session_establishment_timeout(&self) -> Duration {
+        self.session_establishment_timeout
+    }
+
+    /// Sets the session establishment timeout.
+    ///
+    /// See [`Self::session_establishment_timeout`]. Endpoint construction rejects unrepresentable
+    /// timeouts.
+    pub fn set_session_establishment_timeout(&mut self, timeout: Duration) {
+        self.session_establishment_timeout = timeout;
+    }
+
+    /// Returns the pending session limit.
+    ///
+    /// Counts connections admitted by [`Endpoint::accept`](crate::Endpoint::accept) until a
+    /// [`SessionRequest`](crate::endpoint::SessionRequest) is returned or the attempt ends.
+    /// Excess connections are refused immediately. Quinn separately bounds incoming attempts
+    /// waiting for acceptance. Unpolled [`IncomingSession`](crate::endpoint::IncomingSession)
+    /// handles and futures retain a slot until completion, expiry, or drop. Zero is rejected at
+    /// endpoint construction. Endpoints fix this value at construction. Reload preserves it.
+    /// Defaults to [`Self::DEFAULT_MAX_PENDING_SESSIONS`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # fn configure(identity: wtransport::Identity) {
+    /// use std::time::Duration;
+    /// use wtransport::ServerConfig;
+    ///
+    /// let mut config = ServerConfig::builder()
+    ///     .with_bind_default(4433)
+    ///     .with_identity(identity)
+    ///     .build();
+    ///
+    /// config.set_session_establishment_timeout(Duration::from_secs(5));
+    /// config.set_max_pending_sessions(64);
+    /// # }
+    /// # let _ = configure;
+    /// ```
+    pub fn max_pending_sessions(&self) -> usize {
+        self.max_pending_sessions
+    }
+
+    /// Sets the pending session limit.
+    ///
+    /// See [`Self::max_pending_sessions`]. Endpoint construction rejects zero and limits above
+    /// the supported maximum.
+    pub fn set_max_pending_sessions(&mut self, max_pending_sessions: usize) {
+        self.max_pending_sessions = max_pending_sessions;
     }
 
     /// Returns a reference to the inner QUIC endpoint configuration.
@@ -398,18 +484,14 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ServerConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// Sets a custom TLS server configuration.
     ///
-    /// This method is provided for advanced users who need fine-grained control over the
-    /// TLS configuration. It allows you to pass a preconfigured [`rustls::ServerConfig`]
-    /// instance to customize the TLS settings according to your specific requirements.
+    /// The configuration must enable [`rustls::version::TLS13`], include a
+    /// QUIC-compatible [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`], and
+    /// set [`rustls::ServerConfig::max_early_data_size`] to `0` or `u32::MAX`.
+    /// [`try_build`](ServerConfigBuilder::try_build) validates these requirements.
     ///
-    /// Generally, it is recommended to use the [`with_identity`](Self::with_identity) method
-    /// to configure TLS with safe defaults and an TLS [`Identity`].
+    /// For most use cases, prefer [`with_identity`](Self::with_identity).
     ///
     /// # Example
     ///
@@ -492,20 +574,11 @@ impl ServerConfigBuilder<states::WantsIdentity> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Configures the server with both a custom TLS configuration and a custom QUIC transport
-    /// configuration.
+    /// Sets custom TLS and transport configurations.
     ///
-    /// This method is designed for advanced users who require full control over both the TLS
-    /// and transport settings. It allows you to pass a preconfigured [`TlsServerConfig`] and
-    /// a custom [`QuicTransportConfig`] to fine-tune both layers of the server configuration.
-    ///
-    /// # Parameters
-    ///
-    /// - `tls_config`: A custom [`TlsServerConfig`] instance that allows you to specify
-    ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
-    /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
-    ///   various QUIC transport-layer settings according to your requirements.
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ServerConfigBuilder::with_custom_tls).
+    /// `quic_transport_config` customizes QUIC transport settings.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -527,6 +600,8 @@ impl ServerConfigBuilder<states::WantsIdentity> {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: quinn::EndpointConfig::default(),
             quic_config,
+            session_establishment_timeout: ServerConfig::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT,
+            max_pending_sessions: ServerConfig::DEFAULT_MAX_PENDING_SESSIONS,
         }
     }
 
@@ -547,28 +622,47 @@ impl ServerConfigBuilder<states::WantsIdentity> {
 }
 
 impl ServerConfigBuilder<states::WantsTransportConfigServer> {
-    /// Completes configuration process.
+    /// Builds the server configuration.
     ///
     /// # Panics
     ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// Panics if the TLS configuration cannot be used for QUIC. See
+    /// [`Self::try_build`].
     #[must_use]
     pub fn build(self) -> ServerConfig {
-        let crypto: Arc<quinn::crypto::rustls::QuicServerConfig> = Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(self.0.tls_config)
-                .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing"),
-        );
+        self.try_build()
+            .expect("invalid TLS configuration for QUIC")
+    }
 
-        let mut quic_config = quinn::ServerConfig::with_crypto(crypto);
+    /// Validates and builds the server configuration.
+    ///
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ServerConfigBuilder::with_custom_tls).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the TLS configuration cannot be used for QUIC.
+    pub fn try_build(self) -> Result<ServerConfig, rustls::Error> {
+        let initial_suite = self.0.tls_config.quic_initial_suite()?;
+        let tls_config = Arc::new(self.0.tls_config);
+        let crypto =
+            quinn::crypto::rustls::QuicServerConfig::with_initial(tls_config, initial_suite)
+                .map_err(|_| {
+                    rustls::Error::General("QUIC requires TLS13_AES_128_GCM_SHA256".into())
+                })?;
+
+        let mut quic_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
 
         quic_config.transport_config(Arc::new(self.0.transport_config));
         quic_config.migration(self.0.migration);
 
-        ServerConfig {
+        Ok(ServerConfig {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
-        }
+            session_establishment_timeout: ServerConfig::DEFAULT_SESSION_ESTABLISHMENT_TIMEOUT,
+            max_pending_sessions: ServerConfig::DEFAULT_MAX_PENDING_SESSIONS,
+        })
     }
 
     /// Maximum duration of inactivity to accept before timing out the connection.
@@ -659,9 +753,8 @@ impl ServerConfigBuilder<states::WantsTransportConfigServer> {
 /// The caller must supply a TLS root store configuration for server certificate validation.
 /// The following options are mutually exclusive:
 ///
-/// - [`with_native_certs`](ClientConfigBuilder::with_native_certs): configures to use
-///   root certificates found in the platform's native certificate store. This is the *default*
-///   configuration as it uses root store installed on the current machine.
+/// - [`with_native_certs`](ClientConfigBuilder::with_native_certs): uses the platform's
+///   trusted roots by default. `SSL_CERT_FILE` and `SSL_CERT_DIR` can override them.
 /// - [`with_server_certificate_hashes`][cert_hashes]: configures the client to accept
 ///   *some* certificates mapped to hashes. This can be used to connect to self signed
 ///   certificates securely, where the hash of the certificate is shared in advance
@@ -864,10 +957,8 @@ impl ClientConfigBuilder<states::WantsBindAddress> {
 impl ClientConfigBuilder<states::WantsRootStore> {
     /// Configures the client to use native (local) root certificates for server validation.
     ///
-    /// This method loads trusted root certificates from the system's certificate store,
-    /// ensuring that your client can trust certificates signed by well-known authorities.
-    ///
-    /// It configures safe default TLS configuration.
+    /// By default, the client trusts the platform's certificate store. If set, `SSL_CERT_FILE`
+    /// and `SSL_CERT_DIR` can replace those roots with certificates from the specified locations.
     pub fn with_native_certs(self) -> ClientConfigBuilder<states::WantsTransportConfigClient> {
         use crate::tls::client::build_default_tls_config;
 
@@ -958,18 +1049,14 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, endpoint_config, transport_config)
     }
 
-    /// Allows for manual configuration of a custom TLS setup using a provided
-    /// [`rustls::ClientConfig`], which must support
-    /// [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`]. A suitable configuration
-    /// can be obtained using the `ring` crypto provider with a set of versions containing
-    /// [`rustls::version::TLS13`].
+    /// Sets a custom TLS client configuration.
     ///
-    /// This method is provided for advanced users who need fine-grained control over the
-    /// TLS configuration. It allows you to pass a preconfigured [`rustls::ClientConfig`]
-    /// instance to customize the TLS settings according to your specific requirements.
+    /// The configuration must enable [`rustls::version::TLS13`] and include a
+    /// QUIC-compatible [`rustls::CipherSuite::TLS13_AES_128_GCM_SHA256`].
+    /// [`try_build`](ClientConfigBuilder::try_build) validates these requirements.
     ///
-    /// For most use cases, it is recommended to use the [`with_native_certs`](Self::with_native_certs)
-    /// method to configure TLS with safe defaults.
+    /// For most use cases, prefer
+    /// [`with_native_certs`](Self::with_native_certs).
     pub fn with_custom_tls(
         self,
         tls_config: TlsClientConfig,
@@ -980,8 +1067,8 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, endpoint_config, transport_config)
     }
 
-    /// Similar to [`with_native_certs`](Self::with_native_certs), but it allows specifying a custom
-    /// QUIC transport configuration.
+    /// Uses a custom QUIC transport configuration with the same trusted roots as
+    /// [`with_native_certs`](Self::with_native_certs), including `SSL_CERT_FILE` and `SSL_CERT_DIR` overrides.
     ///
     /// # Parameters
     ///
@@ -1018,20 +1105,11 @@ impl ClientConfigBuilder<states::WantsRootStore> {
         self.with(tls_config, quic_endpoint_config, quic_transport_config)
     }
 
-    /// Configures the client with both a custom TLS configuration and a custom QUIC transport
-    /// configuration.
+    /// Sets custom TLS and transport configurations.
     ///
-    /// This method is designed for advanced users who require full control over both the TLS
-    /// and transport settings. It allows you to pass a preconfigured [`TlsClientConfig`] and
-    /// a custom [`QuicTransportConfig`] to fine-tune both layers of the server configuration.
-    ///
-    /// # Parameters
-    ///
-    /// - `tls_config`: A custom [`TlsClientConfig`] instance that allows you to specify
-    ///   detailed TLS settings, such as ciphersuites, certificate verification, and more. It must
-    ///   support TLS 1.3 (see the documentation of [`Self::with_custom_tls`]).
-    /// - `quic_transport_config`: A custom [`QuicTransportConfig`] instance that allows you to specify
-    ///   various QUIC transport-layer settings according to your requirements.
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ClientConfigBuilder::with_custom_tls).
+    /// `quic_transport_config` customizes QUIC transport settings.
     #[cfg(feature = "quinn")]
     #[cfg_attr(docsrs, doc(cfg(feature = "quinn")))]
     pub fn with_custom_tls_and_transport(
@@ -1074,25 +1152,44 @@ impl ClientConfigBuilder<states::WantsRootStore> {
 }
 
 impl ClientConfigBuilder<states::WantsTransportConfigClient> {
-    /// Completes configuration process.
+    /// Builds the client configuration.
     ///
     /// # Panics
     ///
-    /// See the documentation of [`Self::with_custom_tls`] for the TLS 1.3 requirement.
+    /// Panics if the TLS configuration cannot be used for QUIC. See
+    /// [`Self::try_build`].
     #[must_use]
     pub fn build(self) -> ClientConfig {
-        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(self.0.tls_config)
-            .expect("CipherSuite::TLS13_AES_128_GCM_SHA256 missing");
+        self.try_build()
+            .expect("invalid TLS configuration for QUIC")
+    }
+
+    /// Validates and builds the client configuration.
+    ///
+    /// The TLS configuration must meet the requirements documented in
+    /// [`with_custom_tls`](ClientConfigBuilder::with_custom_tls).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the TLS configuration cannot be used for QUIC.
+    pub fn try_build(self) -> Result<ClientConfig, rustls::Error> {
+        let initial_suite = self.0.tls_config.check_quic()?;
+        let tls_config = Arc::new(self.0.tls_config);
+        let crypto =
+            quinn::crypto::rustls::QuicClientConfig::with_initial(tls_config, initial_suite)
+                .map_err(|_| {
+                    rustls::Error::General("QUIC requires TLS13_AES_128_GCM_SHA256".into())
+                })?;
 
         let mut quic_config = quinn::ClientConfig::new(Arc::new(crypto));
         quic_config.transport_config(Arc::new(self.0.transport_config));
 
-        ClientConfig {
+        Ok(ClientConfig {
             bind_address_config: self.0.bind_address_config,
             endpoint_config: self.0.endpoint_config,
             quic_config,
             dns_resolver: self.0.dns_resolver,
-        }
+        })
     }
 
     /// Maximum duration of inactivity to accept before timing out the connection.
@@ -1283,5 +1380,157 @@ impl Debug for InvalidIdleTimeout {
 impl Display for InvalidIdleTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         Debug::fmt(self, f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClientConfig;
+    use super::ServerConfig;
+    use crate::tls::default_crypto_provider;
+
+    #[test]
+    fn client_try_build_rejects_missing_initial_suite() {
+        let tls_config =
+            utils::client_tls_config(utils::provider_without_aes128(), utils::TLS13_ONLY);
+        let result = ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn server_try_build_rejects_missing_initial_suite() {
+        let tls_config =
+            utils::server_tls_config(utils::provider_without_aes128(), utils::TLS13_ONLY);
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_try_build_rejects_tls12_only() {
+        let tls_config = utils::client_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let result = ClientConfig::builder()
+            .with_bind_default()
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn server_try_build_rejects_tls12_only() {
+        let tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS12_ONLY);
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn client_try_build_accepts_tls13_versions() {
+        for versions in utils::VALID_VERSIONS {
+            let result = ClientConfig::builder()
+                .with_bind_default()
+                .with_custom_tls(utils::client_tls_config(
+                    default_crypto_provider(),
+                    versions,
+                ))
+                .try_build();
+
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn server_try_build_accepts_tls13_versions() {
+        for versions in utils::VALID_VERSIONS {
+            let result = ServerConfig::builder()
+                .with_bind_default(4433)
+                .with_custom_tls(utils::server_tls_config(
+                    default_crypto_provider(),
+                    versions,
+                ))
+                .try_build();
+
+            assert!(result.is_ok());
+        }
+    }
+
+    #[test]
+    fn server_try_build_accepts_max_early_data_size() {
+        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        tls_config.max_early_data_size = u32::MAX;
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn server_try_build_rejects_invalid_early_data_size() {
+        let mut tls_config = utils::server_tls_config(default_crypto_provider(), utils::TLS13_ONLY);
+        tls_config.max_early_data_size = 1024;
+        let result = ServerConfig::builder()
+            .with_bind_default(4433)
+            .with_custom_tls(tls_config)
+            .try_build();
+
+        assert!(result.is_err());
+    }
+
+    mod utils {
+        use crate::config::TlsClientConfig;
+        use crate::config::TlsServerConfig;
+        use crate::tls::default_crypto_provider;
+        use rustls::SupportedProtocolVersion;
+        use std::sync::Arc;
+
+        pub(super) const TLS13_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        pub(super) const TLS12_ONLY: &[&SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        pub(super) const VALID_VERSIONS: [&[&SupportedProtocolVersion]; 2] = [
+            TLS13_ONLY,
+            &[&rustls::version::TLS13, &rustls::version::TLS12],
+        ];
+
+        pub(super) fn provider_without_aes128() -> rustls::crypto::CryptoProvider {
+            let mut provider = default_crypto_provider();
+            provider
+                .cipher_suites
+                .retain(|suite| suite.suite() != rustls::CipherSuite::TLS13_AES_128_GCM_SHA256);
+            provider
+        }
+
+        pub(super) fn client_tls_config(
+            provider: rustls::crypto::CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> TlsClientConfig {
+            TlsClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+        }
+
+        pub(super) fn server_tls_config(
+            provider: rustls::crypto::CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+        ) -> TlsServerConfig {
+            TlsServerConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(versions)
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()))
+        }
     }
 }

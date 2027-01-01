@@ -12,6 +12,7 @@ use crate::session::SessionRequest;
 use crate::stream_header;
 use crate::stream_header::StreamHeader;
 use crate::stream_header::StreamKind;
+use crate::varint::VarInt;
 
 #[cfg(feature = "async")]
 use crate::bytes::AsyncRead;
@@ -45,6 +46,116 @@ pub type IoWriteError = bytes::IoWriteError;
 pub struct Stream<K, S> {
     kind: K,
     stage: S,
+}
+
+enum FrameContext<'a> {
+    Request,
+    RemoteRequest(&'a mut bool),
+    Control(&'a mut bool),
+    OtherUni,
+}
+
+impl FrameContext<'_> {
+    fn read<'a, R>(mut self, reader: &mut R) -> Result<Option<Frame<'a>>, ErrorCode>
+    where
+        R: BytesReader<'a>,
+    {
+        while let Some(id) = reader.get_varint() {
+            let kind = self.validate_type(id)?;
+
+            match Frame::read_payload(kind, reader) {
+                Ok(None) => return Ok(None),
+                Ok(Some(frame)) => {
+                    self.frame_complete();
+                    return Ok(Some(frame));
+                }
+                Err(frame::ParseError::UnknownFrame) => self.frame_complete(),
+                Err(frame::ParseError::InvalidSessionId) => return Err(ErrorCode::Id),
+                Err(frame::ParseError::PayloadTooBig) => return Err(ErrorCode::ExcessiveLoad),
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn read_from_buffer<'a>(
+        self,
+        reader: &mut BufferReader<'a>,
+    ) -> Result<Option<Frame<'a>>, ErrorCode> {
+        let mut child = reader.child();
+        let frame = self.read(&mut *child)?;
+        if frame.is_some() {
+            child.commit();
+        }
+
+        Ok(frame)
+    }
+
+    #[cfg(feature = "async")]
+    async fn read_async<'a, R>(mut self, reader: &mut R) -> Result<Frame<'a>, IoReadError>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+    {
+        use crate::bytes::BytesReaderAsync;
+
+        loop {
+            let id = reader.get_varint().await.map_err(Self::io_error)?;
+            let kind = self.validate_type(id).map_err(IoReadError::H3)?;
+
+            match Frame::read_payload_async(kind, reader).await {
+                Ok(frame) => {
+                    self.frame_complete();
+                    return Ok(frame);
+                }
+                Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
+                    self.frame_complete()
+                }
+                Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
+                    return Err(IoReadError::H3(ErrorCode::Id));
+                }
+                Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
+                    return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
+                }
+                Err(frame::IoReadError::IO(error)) => return Err(Self::io_error(error)),
+            }
+        }
+    }
+
+    #[cfg(feature = "async")]
+    fn io_error(error: bytes::IoReadError) -> IoReadError {
+        match error {
+            bytes::IoReadError::UnexpectedFin => IoReadError::H3(ErrorCode::Frame),
+            error => IoReadError::IO(error),
+        }
+    }
+
+    fn validate_type(&self, id: VarInt) -> Result<Option<FrameKind>, ErrorCode> {
+        // HTTP/2-only frame types are forbidden even when extensions are ignored (RFC 9114 §7.2.8).
+        if matches!(id.into_inner(), 0x02 | 0x06 | 0x08 | 0x09) {
+            return Err(ErrorCode::FrameUnexpected);
+        }
+
+        let kind = FrameKind::parse(id);
+        match (self, kind) {
+            (Self::Control(false), Some(FrameKind::Settings)) => Ok(kind),
+            (Self::Control(false), _) => Err(ErrorCode::MissingSettings),
+            (Self::OtherUni, Some(FrameKind::Settings)) => Ok(kind),
+            (_, Some(FrameKind::Settings)) => Err(ErrorCode::FrameUnexpected),
+            (Self::Control(_) | Self::OtherUni, Some(FrameKind::Data | FrameKind::Headers)) => {
+                Err(ErrorCode::FrameUnexpected)
+            }
+            (Self::RemoteRequest(false), Some(FrameKind::WebTransport)) => Ok(kind),
+            (Self::RemoteRequest(true), Some(FrameKind::WebTransport)) => Err(ErrorCode::Frame),
+            (_, Some(FrameKind::WebTransport)) => Err(ErrorCode::FrameUnexpected),
+            _ => Ok(kind),
+        }
+    }
+
+    fn frame_complete(&mut self) {
+        if let Self::RemoteRequest(done) | Self::Control(done) = self {
+            **done = true;
+        }
+    }
 }
 
 /// Bidirectional remote stream implementations.
@@ -88,28 +199,12 @@ pub mod biremote {
         where
             R: BytesReader<'a>,
         {
-            loop {
-                match Frame::read(bytes_reader) {
-                    Ok(Some(frame)) => {
-                        return Ok(Some(self.validate_frame(frame)?));
-                    }
-                    Ok(None) => {
-                        return Ok(None);
-                    }
-                    Err(frame::ParseError::UnknownFrame) => {
-                        continue;
-                    }
-                    Err(frame::ParseError::InvalidSessionId) => {
-                        return Err(ErrorCode::Id);
-                    }
-                    Err(frame::ParseError::PayloadTooBig) => {
-                        return Err(ErrorCode::ExcessiveLoad);
-                    }
-                }
-            }
+            FrameContext::RemoteRequest(&mut self.stage.first_frame_done).read(bytes_reader)
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -119,29 +214,9 @@ pub mod biremote {
         where
             R: AsyncRead + Unpin + ?Sized,
         {
-            loop {
-                match Frame::read_async(reader).await {
-                    Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
-                        continue;
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
-                        return Err(IoReadError::H3(ErrorCode::Id));
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
-                        return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
-                    }
-                    Err(frame::IoReadError::IO(io_error)) => {
-                        if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                            return Err(IoReadError::H3(ErrorCode::Frame));
-                        }
-
-                        return Err(IoReadError::IO(io_error));
-                    }
-                }
-            }
+            FrameContext::RemoteRequest(&mut self.stage.first_frame_done)
+                .read_async(reader)
+                .await
         }
 
         /// See [`Frame::read_from_buffer`].
@@ -149,15 +224,14 @@ pub mod biremote {
             &mut self,
             buffer_reader: &mut BufferReader<'a>,
         ) -> Result<Option<Frame<'a>>, ErrorCode> {
-            let mut buffer_reader_child = buffer_reader.child();
-
-            match self.read_frame(&mut *buffer_reader_child)? {
-                Some(frame) => {
-                    buffer_reader_child.commit();
-                    Ok(Some(frame))
-                }
-                None => Ok(None),
+            let mut first_frame_done = self.stage.first_frame_done;
+            let frame = FrameContext::RemoteRequest(&mut first_frame_done)
+                .read_from_buffer(buffer_reader)?;
+            if frame.is_some() {
+                self.stage.first_frame_done = first_frame_done;
             }
+
+            Ok(frame)
         }
 
         /// See [`Frame::write`].
@@ -207,24 +281,6 @@ pub mod biremote {
             session::StreamSession {
                 kind: Bi,
                 stage: Session::new(session_request),
-            }
-        }
-
-        fn validate_frame<'a>(&mut self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
-            let first_frame_done = self.stage.set_first_frame();
-
-            match frame.kind() {
-                FrameKind::Data => Ok(frame),
-                FrameKind::Headers => Ok(frame),
-                FrameKind::Settings => Err(ErrorCode::FrameUnexpected),
-                FrameKind::WebTransport => {
-                    if !first_frame_done {
-                        Ok(frame)
-                    } else {
-                        Err(ErrorCode::Frame)
-                    }
-                }
-                FrameKind::Exercise(_) => Ok(frame),
             }
         }
     }
@@ -279,28 +335,12 @@ pub mod bilocal {
         where
             R: BytesReader<'a>,
         {
-            loop {
-                match Frame::read(bytes_reader) {
-                    Ok(Some(frame)) => {
-                        return Ok(Some(self.validate_frame(frame)?));
-                    }
-                    Ok(None) => {
-                        return Ok(None);
-                    }
-                    Err(frame::ParseError::UnknownFrame) => {
-                        continue;
-                    }
-                    Err(frame::ParseError::InvalidSessionId) => {
-                        return Err(ErrorCode::Id);
-                    }
-                    Err(frame::ParseError::PayloadTooBig) => {
-                        return Err(ErrorCode::ExcessiveLoad);
-                    }
-                }
-            }
+            FrameContext::Request.read(bytes_reader)
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -310,29 +350,7 @@ pub mod bilocal {
         where
             R: AsyncRead + Unpin + ?Sized,
         {
-            loop {
-                match Frame::read_async(reader).await {
-                    Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
-                        continue;
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
-                        return Err(IoReadError::H3(ErrorCode::Id));
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
-                        return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
-                    }
-                    Err(frame::IoReadError::IO(io_error)) => {
-                        if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                            return Err(IoReadError::H3(ErrorCode::Frame));
-                        }
-
-                        return Err(IoReadError::IO(io_error));
-                    }
-                }
-            }
+            FrameContext::Request.read_async(reader).await
         }
 
         /// See [`Frame::read_from_buffer`].
@@ -340,15 +358,7 @@ pub mod bilocal {
             &self,
             buffer_reader: &mut BufferReader<'a>,
         ) -> Result<Option<Frame<'a>>, ErrorCode> {
-            let mut buffer_reader_child = buffer_reader.child();
-
-            match self.read_frame(&mut *buffer_reader_child)? {
-                Some(frame) => {
-                    buffer_reader_child.commit();
-                    Ok(Some(frame))
-                }
-                None => Ok(None),
-            }
+            FrameContext::Request.read_from_buffer(buffer_reader)
         }
 
         /// See [`Frame::write`].
@@ -468,16 +478,6 @@ pub mod bilocal {
                 stage: Session::new(session_request),
             }
         }
-
-        fn validate_frame<'a>(&self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
-            match frame.kind() {
-                FrameKind::Data => Ok(frame),
-                FrameKind::Headers => Ok(frame),
-                FrameKind::Settings => Err(ErrorCode::FrameUnexpected),
-                FrameKind::WebTransport => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Exercise(_) => Ok(frame),
-            }
-        }
     }
 
     impl StreamBiLocalWT {
@@ -595,30 +595,12 @@ pub mod uniremote {
         where
             R: BytesReader<'a>,
         {
-            assert!(!matches!(self.kind(), StreamKind::WebTransport));
-
-            loop {
-                match Frame::read(bytes_reader) {
-                    Ok(Some(frame)) => {
-                        return Ok(Some(self.validate_frame(frame)?));
-                    }
-                    Ok(None) => {
-                        return Ok(None);
-                    }
-                    Err(frame::ParseError::UnknownFrame) => {
-                        continue;
-                    }
-                    Err(frame::ParseError::InvalidSessionId) => {
-                        return Err(ErrorCode::Id);
-                    }
-                    Err(frame::ParseError::PayloadTooBig) => {
-                        return Err(ErrorCode::ExcessiveLoad);
-                    }
-                }
-            }
+            self.frame_context().read(bytes_reader)
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         ///
         /// # Panics
         ///
@@ -632,31 +614,7 @@ pub mod uniremote {
         where
             R: AsyncRead + Unpin + ?Sized,
         {
-            assert!(!matches!(self.kind(), StreamKind::WebTransport));
-
-            loop {
-                match Frame::read_async(reader).await {
-                    Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
-                        continue;
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
-                        return Err(IoReadError::H3(ErrorCode::Id));
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
-                        return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
-                    }
-                    Err(frame::IoReadError::IO(io_error)) => {
-                        if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                            return Err(IoReadError::H3(ErrorCode::Frame));
-                        }
-
-                        return Err(IoReadError::IO(io_error));
-                    }
-                }
-            }
+            self.frame_context().read_async(reader).await
         }
 
         /// See [`Frame::read_from_buffer`].
@@ -668,15 +626,7 @@ pub mod uniremote {
             &mut self,
             buffer_reader: &mut BufferReader<'a>,
         ) -> Result<Option<Frame<'a>>, ErrorCode> {
-            let mut buffer_reader_child = buffer_reader.child();
-
-            match self.read_frame(&mut *buffer_reader_child)? {
-                Some(frame) => {
-                    buffer_reader_child.commit();
-                    Ok(Some(frame))
-                }
-                None => Ok(None),
-            }
+            self.frame_context().read_from_buffer(buffer_reader)
         }
 
         /// Upgrades to a WebTransport stream.
@@ -716,13 +666,11 @@ pub mod uniremote {
                 .session_id()
         }
 
-        fn validate_frame<'a>(&mut self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
-            match frame.kind() {
-                FrameKind::Data => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Headers => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Settings => Ok(frame),
-                FrameKind::WebTransport => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Exercise(_) => Ok(frame),
+        fn frame_context(&mut self) -> FrameContext<'_> {
+            match self.kind() {
+                StreamKind::Control => FrameContext::Control(&mut self.stage.first_frame_done),
+                StreamKind::WebTransport => panic!("WebTransport streams carry raw bytes"),
+                _ => FrameContext::OtherUni,
             }
         }
     }
@@ -929,28 +877,12 @@ pub mod session {
         where
             R: BytesReader<'a>,
         {
-            loop {
-                match Frame::read(bytes_reader) {
-                    Ok(Some(frame)) => {
-                        return Ok(Some(self.validate_frame(frame)?));
-                    }
-                    Ok(None) => {
-                        return Ok(None);
-                    }
-                    Err(frame::ParseError::UnknownFrame) => {
-                        continue;
-                    }
-                    Err(frame::ParseError::InvalidSessionId) => {
-                        return Err(ErrorCode::Id);
-                    }
-                    Err(frame::ParseError::PayloadTooBig) => {
-                        return Err(ErrorCode::ExcessiveLoad);
-                    }
-                }
-            }
+            FrameContext::Request.read(bytes_reader)
         }
 
         /// See [`Frame::read_async`].
+        ///
+        /// Dropping this future mid-frame loses the bytes already read.
         #[cfg(feature = "async")]
         #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
         pub async fn read_frame_async<'a, R>(
@@ -960,29 +892,7 @@ pub mod session {
         where
             R: AsyncRead + Unpin + ?Sized,
         {
-            loop {
-                match Frame::read_async(reader).await {
-                    Ok(frame) => {
-                        return self.validate_frame(frame).map_err(IoReadError::H3);
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::UnknownFrame)) => {
-                        continue;
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::InvalidSessionId)) => {
-                        return Err(IoReadError::H3(ErrorCode::Id));
-                    }
-                    Err(frame::IoReadError::Parse(frame::ParseError::PayloadTooBig)) => {
-                        return Err(IoReadError::H3(ErrorCode::ExcessiveLoad));
-                    }
-                    Err(frame::IoReadError::IO(io_error)) => {
-                        if matches!(io_error, bytes::IoReadError::UnexpectedFin) {
-                            return Err(IoReadError::H3(ErrorCode::Frame));
-                        }
-
-                        return Err(IoReadError::IO(io_error));
-                    }
-                }
-            }
+            FrameContext::Request.read_async(reader).await
         }
 
         /// See [`Frame::read_from_buffer`].
@@ -990,15 +900,7 @@ pub mod session {
             &self,
             buffer_reader: &mut BufferReader<'a>,
         ) -> Result<Option<Frame<'a>>, ErrorCode> {
-            let mut buffer_reader_child = buffer_reader.child();
-
-            match self.read_frame(&mut *buffer_reader_child)? {
-                Some(frame) => {
-                    buffer_reader_child.commit();
-                    Ok(Some(frame))
-                }
-                None => Ok(None),
-            }
+            FrameContext::Request.read_from_buffer(buffer_reader)
         }
 
         /// See [`Frame::write`].
@@ -1037,16 +939,6 @@ pub mod session {
         pub fn request(&self) -> &SessionRequest {
             self.stage.request()
         }
-
-        fn validate_frame<'a>(&self, frame: Frame<'a>) -> Result<Frame<'a>, ErrorCode> {
-            match frame.kind() {
-                FrameKind::Data => Ok(frame),
-                FrameKind::Headers => Ok(frame),
-                FrameKind::Settings => Err(ErrorCode::FrameUnexpected),
-                FrameKind::WebTransport => Err(ErrorCode::FrameUnexpected),
-                FrameKind::Exercise(_) => Ok(frame),
-            }
-        }
     }
 }
 
@@ -1060,7 +952,7 @@ pub mod types {
     /// HTTP3 stream type.
     pub struct H3 {
         stream_header: Option<StreamHeader>,
-        first_frame_done: bool,
+        pub(super) first_frame_done: bool,
     }
 
     impl H3 {
@@ -1074,7 +966,7 @@ pub mod types {
 
         /// Sets the first frame to done.
         ///
-        /// Returns the previous value (false it this is the first frame).
+        /// Returns the previous value (false if this is the first frame).
         #[inline(always)]
         pub(super) fn set_first_frame(&mut self) -> bool {
             std::mem::replace(&mut self.first_frame_done, true)
@@ -1182,7 +1074,6 @@ pub mod types {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::varint::VarInt;
     use std::borrow::Cow;
 
     #[test]
@@ -1229,5 +1120,145 @@ mod tests {
         let frame = stream.read_frame_from_buffer(&mut buffer_reader);
 
         assert!(matches!(frame, Err(ErrorCode::Frame)));
+    }
+
+    #[test]
+    fn incomplete_buffer_preserves_first_frame() {
+        let mut stream = Stream::accept_bi().upgrade();
+        let mut reader = BufferReader::new(&[0x22, 0x00]);
+
+        assert!(stream
+            .read_frame_from_buffer(&mut reader)
+            .unwrap()
+            .is_none());
+        assert_eq!(reader.offset(), 0);
+        assert!(!stream.stage.first_frame_done);
+    }
+
+    #[test]
+    fn bi_remote_webtransport_after_unknown_frame() {
+        let mut buffer = vec![0x22, 0x01, 0x00];
+        Frame::new_webtransport(SessionId::maybe_invalid(VarInt::from_u32(0)))
+            .write(&mut buffer)
+            .unwrap();
+
+        let mut buffer_reader = BufferReader::new(buffer.as_slice());
+        let mut stream = Stream::accept_bi().upgrade();
+        let frame = stream.read_frame_from_buffer(&mut buffer_reader);
+
+        assert!(matches!(frame, Err(ErrorCode::Frame)));
+    }
+
+    #[test]
+    fn control_requires_settings_before_reading_length() {
+        for id in [0x00, 0x22] {
+            let buffer = [0x00, id];
+            let mut reader = BufferReader::new(&buffer);
+            let uniremote::MaybeUpgradeH3::H3(mut stream) =
+                Stream::accept_uni().upgrade(&mut reader).unwrap()
+            else {
+                panic!("stream header is complete");
+            };
+
+            for _ in 0..2 {
+                assert!(matches!(
+                    stream.read_frame_from_buffer(&mut reader),
+                    Err(ErrorCode::MissingSettings)
+                ));
+                assert_eq!(reader.offset(), 1);
+            }
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn control_requires_settings_before_reading_length_async() {
+        for id in [0x00, 0x22] {
+            let mut reader = &[0x00, id, 0x53, 0x88][..];
+            let mut stream = Stream::accept_uni()
+                .upgrade_async(&mut reader)
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                stream.read_frame_async(&mut reader).await,
+                Err(IoReadError::H3(ErrorCode::MissingSettings))
+            ));
+            assert_eq!(reader, &[0x53, 0x88]);
+        }
+    }
+
+    #[test]
+    fn rejects_http2_frame_types() {
+        for id in [0x02, 0x06, 0x08, 0x09] {
+            let mut stream = Stream::accept_bi().upgrade();
+            assert!(matches!(
+                stream.read_frame(&mut &[id][..]),
+                Err(ErrorCode::FrameUnexpected)
+            ));
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn control_rejects_http2_frames_and_duplicate_settings() {
+        for id in [0x02, 0x04, 0x06, 0x08, 0x09] {
+            let mut reader = &[0x00, 0x04, 0x00, id][..];
+            let mut stream = Stream::accept_uni()
+                .upgrade_async(&mut reader)
+                .await
+                .unwrap();
+
+            stream.read_frame_async(&mut reader).await.unwrap();
+            assert!(matches!(
+                stream.read_frame_async(&mut reader).await,
+                Err(IoReadError::H3(ErrorCode::FrameUnexpected))
+            ));
+        }
+    }
+
+    // Control stream, SETTINGS, unknown extension, GREASE.
+    const CONTROL_WITH_EXTENSION: &[u8] = &[0, 4, 0, 0x22, 1, 0, 0x21, 1, 42];
+
+    #[test]
+    fn uni_remote_skips_unknown_frame() {
+        let mut buffer_reader = BufferReader::new(CONTROL_WITH_EXTENSION);
+
+        let uniremote::MaybeUpgradeH3::H3(mut stream) =
+            Stream::accept_uni().upgrade(&mut buffer_reader).unwrap()
+        else {
+            panic!("stream header is complete");
+        };
+
+        let frame = stream
+            .read_frame_from_buffer(&mut buffer_reader)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Settings));
+
+        let frame = stream
+            .read_frame_from_buffer(&mut buffer_reader)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Exercise(_)));
+        assert_eq!(frame.payload(), &[42]);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn uni_remote_skips_unknown_frame_async() {
+        let mut reader = CONTROL_WITH_EXTENSION;
+
+        let mut stream = Stream::accept_uni()
+            .upgrade_async(&mut reader)
+            .await
+            .unwrap();
+
+        let frame = stream.read_frame_async(&mut reader).await.unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Settings));
+
+        let frame = stream.read_frame_async(&mut reader).await.unwrap();
+        assert!(matches!(frame.kind(), FrameKind::Exercise(_)));
+        assert_eq!(frame.payload(), &[42]);
     }
 }
